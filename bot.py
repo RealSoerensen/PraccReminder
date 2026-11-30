@@ -65,14 +65,16 @@ def session_window(day: date, session: Session) -> tuple[datetime, datetime]:
     return midnight + timedelta(hours=start), midnight + timedelta(hours=end + 24 * (end <= start))  # "23-01" ends tomorrow
 
 
-# checkins.status values: the two buttons below, plus "joined" once the bot has seen the user in voice that day.
+# checkins.status values: "not-coming" and "on-the-way" below, plus "joined" once the bot has seen the user in voice
+# that day. "coming" is never stored: it just undoes "not-coming", so the user is back to normal reminders.
 STATUS_BUTTONS = {
     "not-coming": ("Jeg kommer ikke", discord.ButtonStyle.danger, "Noteret – du er meldt fra d. {:%d/%m}."),
+    "coming": ("Jeg kommer alligevel", discord.ButtonStyle.secondary, "Fedt – du er ikke længere meldt fra d. {:%d/%m}."),
     "on-the-way": ("Jeg er på vej", discord.ButtonStyle.success, "Fedt – du får ikke flere påmindelser d. {:%d/%m}."),
 }
 
 
-class StatusButton(ui.DynamicItem[ui.Button], template=r"(?P<status>not-coming|on-the-way):(?P<day>\d{4}-\d{2}-\d{2})"):
+class StatusButton(ui.DynamicItem[ui.Button], template=r"(?P<status>not-coming|coming|on-the-way):(?P<day>\d{4}-\d{2}-\d{2})"):
     """Persistent button; status and date live in the custom_id so it keeps working after restarts."""
 
     def __init__(self, status: str, day: str):
@@ -85,9 +87,15 @@ class StatusButton(ui.DynamicItem[ui.Button], template=r"(?P<status>not-coming|o
         return cls(match["status"], match["day"])
 
     async def callback(self, interaction: discord.Interaction):
-        with db:  # last button press wins, so "på vej" can undo "kommer ikke" and vice versa
-            db.execute("INSERT OR REPLACE INTO checkins VALUES (?, ?, ?)", (interaction.user.id, self.day, self.status))
-        await interaction.response.send_message(STATUS_BUTTONS[self.status][2].format(date.fromisoformat(self.day)), ephemeral=True)
+        msg = STATUS_BUTTONS[self.status][2].format(date.fromisoformat(self.day))
+        with db:
+            if self.status == "coming":
+                undone = db.execute("DELETE FROM checkins WHERE user_id = ? AND day = ? AND status = 'not-coming'",
+                                    (interaction.user.id, self.day)).rowcount
+                msg = msg if undone else "Du var ikke meldt fra."
+            else:  # last button press wins, so "på vej" can undo "kommer ikke" and vice versa
+                db.execute("INSERT OR REPLACE INTO checkins VALUES (?, ?, ?)", (interaction.user.id, self.day, self.status))
+        await interaction.response.send_message(msg, ephemeral=True)
         await refresh_reminder(self.day)
 
 
@@ -121,7 +129,7 @@ def reminder_view(day: str, lines: str, changed: bool) -> ui.LayoutView:
     if absent:
         text += "\n\n**Kommer ikke:** " + ", ".join(f"<@{u}>" for u in absent)
     view = card(text, ping=True, colour=colour)
-    view.add_item(ui.ActionRow(StatusButton("not-coming", day)))
+    view.add_item(ui.ActionRow(StatusButton("not-coming", day), StatusButton("coming", day)))
     return view
 
 
