@@ -5,7 +5,6 @@ import os
 import re
 import sqlite3
 from datetime import date, datetime, time, timedelta
-from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -18,9 +17,9 @@ VOICE_CHANNEL_ID = int(os.getenv("VOICE_CHANNEL_ID", "1356375033374576731"))
 REMINDER_HOUR = int(os.getenv("SCHEDULER_HOUR", "10"))
 DB_DIR = os.getenv("DB_DIR", "/app/data")
 TZ = ZoneInfo("Europe/Copenhagen")
-# Public sheet, one tab per ISO week named "uge <n>". gviz falls back to the first tab if the name is missing,
-# which day_sessions() catches via the date row.
-SHEET_CSV = "https://docs.google.com/spreadsheets/d/1aNzggPj0sHCmwLqE__UN5IuxlX6xEYLwwiGJkAjjBjY/gviz/tq?tqx=out:csv&headers=0&sheet="
+# Public sheet, one tab per ISO week named "uge <n>". Tabs are looked up by name in the htmlview tab list and
+# downloaded by gid: gviz's ?sheet=<name> silently returns the first tab when the name is missing.
+SHEET_URL = "https://docs.google.com/spreadsheets/d/1aNzggPj0sHCmwLqE__UN5IuxlX6xEYLwwiGJkAjjBjY"
 SESSION_TYPES = {"træning", "official"}  # any other cell value is a player name, not a session
 WEEKDAYS = ["Mandag", "Tirsdag", "Onsdag", "Torsdag", "Fredag", "Lørdag", "Søndag"]
 FETCH_ERROR = "Der opstod en fejl ved hentning af træningsdata."
@@ -35,11 +34,11 @@ Session = tuple[str, str, str]  # (start hour, end hour, kind), e.g. ("19", "22"
 
 
 def day_sessions(rows: list[list[str]], day: date) -> list[Session] | None:
-    """Merged sessions for a day. None if the tab isn't for that date."""
+    """Merged sessions for a day. None if the tab has a date row and it's for another date (e.g. last year's tab)."""
     col = day.weekday() + 1  # A = times, B..H = Monday..Sunday
     cell = lambda r: r[col].strip() if len(r) > col else ""
-    date_row = next((r for r in rows if re.fullmatch(r"\d{1,2}/\d{1,2}", cell(r))), None)
-    if not date_row or tuple(map(int, cell(date_row).split("/"))) != (day.day, day.month):
+    date_row = next((r for r in rows if re.fullmatch(r"\d{1,2}/\d{1,2}", cell(r))), None)  # optional
+    if date_row and tuple(map(int, cell(date_row).split("/"))) != (day.day, day.month):
         return None
 
     sessions = []  # [start, end, kind, row index]
@@ -99,10 +98,23 @@ class StatusButton(ui.DynamicItem[ui.Button], template=r"(?P<status>not-coming|c
         await refresh_reminder(self.day)
 
 
-async def fetch_week(week: int) -> list[list[str]]:
-    async with aiohttp.ClientSession() as s, s.get(SHEET_CSV + quote(f"uge {week}")) as resp:
-        resp.raise_for_status()
-        return list(csv.reader(io.StringIO(await resp.text(encoding="utf-8"))))
+def tab_gid(htmlview: str, name: str) -> str | None:
+    """gid of the tab called `name` (case and surrounding spaces ignored) in the sheet's htmlview page."""
+    tabs = re.findall(r'\{name: "((?:[^"\\]|\\.)*)", pageUrl: "(?:[^"\\]|\\.)*", gid: "(\d+)"', htmlview)
+    return next((gid for tab, gid in tabs if tab.strip().lower() == name.lower()), None)
+
+
+async def fetch_week(week: int) -> list[list[str]] | None:
+    """Rows of the "uge <week>" tab, or None if there is no such tab."""
+    async with aiohttp.ClientSession() as s:
+        async with s.get(f"{SHEET_URL}/htmlview") as resp:
+            resp.raise_for_status()
+            gid = tab_gid(await resp.text(), f"uge {week}")
+        if gid is None:
+            return None
+        async with s.get(f"{SHEET_URL}/export?format=csv&gid={gid}") as resp:
+            resp.raise_for_status()
+            return list(csv.reader(io.StringIO(await resp.text(encoding="utf-8"))))
 
 
 def card(text: str, ping: bool = False, colour: discord.Colour = discord.Colour.blurple()) -> ui.LayoutView:
@@ -143,11 +155,12 @@ async def post_reminder(channel: discord.abc.Messageable) -> None:
     today = datetime.now(TZ).date()
     week = today.isocalendar().week
     try:
-        sessions = day_sessions(await fetch_week(week), today)
+        rows = await fetch_week(week)
     except Exception:
         log.exception("Failed to read the spreadsheet")
         await channel.send(view=card(FETCH_ERROR))
         return
+    sessions = rows and day_sessions(rows, today)
     if sessions is None:
         await channel.send(view=card(f"Kunne ikke finde dagens skema i fanen `uge {week}`."))
         return
@@ -172,6 +185,8 @@ async def build_week_overview(day: date) -> ui.LayoutView:
     except Exception:
         log.exception("Failed to read the spreadsheet")
         return card(FETCH_ERROR)
+    if rows is None:
+        return card(f"Kunne ikke finde ugens skema i fanen `uge {week}`.")
     days = [(d, day_sessions(rows, d)) for d in (monday + timedelta(days=i) for i in range(7))]
     if all(sessions is None for _, sessions in days):
         return card(f"Kunne ikke finde ugens skema i fanen `uge {week}`.")
@@ -228,11 +243,12 @@ async def every_minute():
     now = datetime.now(TZ)
     today = now.date()
     try:
-        sessions = day_sessions(await fetch_week(today.isocalendar().week), today)
+        rows = await fetch_week(today.isocalendar().week)
     except Exception:
         log.exception("Failed to read the spreadsheet")
         return
-    if sessions is None:  # this week's tab is missing
+    sessions = rows and day_sessions(rows, today)
+    if sessions is None:  # this week's tab is missing or is for another date
         return
     await repost_if_changed(today.isoformat(), "\n".join(map(fmt, sessions)), now)
     active = next((s for s in sessions if session_window(today, s)[0] <= now < session_window(today, s)[1]), None)
