@@ -64,7 +64,7 @@ def session_window(day: date, session: Session) -> tuple[datetime, datetime]:
     return midnight + timedelta(hours=start), midnight + timedelta(hours=end + 24 * (end <= start))  # "23-01" ends tomorrow
 
 
-# checkins.status values: "not-coming" and "on-the-way" below, plus "joined" once the bot has seen the user in voice
+# checkins.status values: "not-coming" and "on-the-way" below, "joined" once seen in voice, "notified" after the one start DM
 # that day. "coming" is never stored: it just undoes "not-coming", so the user is back to normal reminders.
 STATUS_BUTTONS = {
     "not-coming": ("Jeg kommer ikke", discord.ButtonStyle.danger, "Noteret – du er meldt fra d. {:%d/%m}."),
@@ -236,7 +236,7 @@ async def repost_if_changed(day: str, lines: str, now: datetime) -> None:
 
 @tasks.loop(minutes=1)
 async def every_minute():
-    """Repost the reminder if today's times changed, and during a session DM everyone on the list every minute
+    """Repost the reminder if today's times changed, and during a session DM everyone on the list once
     until they join voice or press a button."""
     # ponytail: only today's column, so a session after midnight ("24-01") is never nagged and "23-01" stops at 00:00.
     # ponytail: check-ins are per day, so joining the first of two separate sessions also silences the second.
@@ -270,6 +270,8 @@ async def every_minute():
         try:
             dm = await bot.create_dm(discord.Object(id=uid))
             await dm.send(f"**{fmt(active)}** er startet – hop på {voice.mention}!", view=view)
+            with db:  # only one DM per day if they aren't connected in VC / haven't responded
+                db.execute("INSERT OR IGNORE INTO checkins VALUES (?, ?, 'notified')", (uid, day))
         except discord.HTTPException as e:
             log.warning("Could not DM %s: %s", uid, e)
 
